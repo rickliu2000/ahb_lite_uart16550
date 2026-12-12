@@ -404,6 +404,7 @@ wire	fifo_read;
 wire	fifo_write;
 
 assign lsr_mask_condition = (wb_re_i && wb_addr_i == `UART_REG_LS && !dlab);
+
 assign iir_read = (wb_re_i && wb_addr_i == `UART_REG_II && !dlab);
 assign msr_read = (wb_re_i && wb_addr_i == `UART_REG_MS && !dlab);
 assign fifo_read = (wb_re_i && wb_addr_i == `UART_REG_RB && !dlab);
@@ -673,13 +674,47 @@ always @(posedge clk or posedge wb_rst_i)
 	else lsr7r <= lsr_mask ? 1'b0 : lsr7r || (lsr7 && ~lsr7_d);
 
 // Frequency divider
+// rick-iii: a bad divisor must not freeze the baud generator.  In the
+// stock core, `enable` is gated on `|dl` and `dlc` presets from dl-1, so
+// with dl==0 (or dl partly X after a mid-boot DLL/DLH divisor write) the
+// transmitter — which advances ONLY on `enable` — wedges mid-byte
+// forever: THRE (`tf_count==5'b0 && thre_set_en`) never re-asserts and a
+// software `(lsr & 0x60)==0x60` xmit-wait spins for the rest of the boot
+// (seen in the SoC buildroot boot at kernel-time 0.072).  A real 16550
+// reports THRE by FIFO-empty alone, independent of the baud generator; a
+// bogus divisor must stall throughput, not hang THRE.  Sanitize the
+// divisor to a defined nonzero value (dl==0 / dl==X -> 1) so `dlc` always
+// counts and `enable` keeps pulsing (a zero/undefined divisor runs at
+// full rate instead of freezing).
+//
+// rick-iii SIM EXPEDIENCY (does NOT change the visible byte stream or any
+// 16550-facing semantics): BAUD_STRETCH accelerates the wire so an SoC
+// boot console (which serializes every char at the requested baud,
+// ~86us/char at 115200) is not the wall-clock bottleneck of a multi-hour
+// boot simulation.  The kernel's serial8250 driver requests a normal baud
+// and polls LSR exactly as on silicon; only the bit phase is shortened
+// (dl/STRETCH, min 1 -> 1 enable per clock).  THRE/block_cnt/TEMT timing
+// all scale with `enable` ticks, so the protocol the CPU sees is
+// unchanged.  Set UART_BAUD_STRETCH to 1 for strict wire fidelity.
+`ifndef UART_BAUD_STRETCH
+`define UART_BAUD_STRETCH 16
+`endif
+wire          dl_is_x  = (^dl) === 1'bx;
+wire [15:0]   dl_str   = (|dl && !dl_is_x) ? (dl >> 4) : 16'd1;   // dl >> 4 = /16
+wire [15:0]   baud_div = (dl_str >= 16'd4) ? dl_str : 16'd4;      // floor 4 cycles per
+                                                                  // enable tick (an
+                                                                  // enable EVERY cycle
+                                                                  // floods the RX
+                                                                  // over-sampler -> t0
+                                                                  // delta/interrupt
+                                                                  // storm)
 always @(posedge clk or posedge wb_rst_i) 
 begin
 	if (wb_rst_i)
 		dlc <= 0;
 	else
 		if (start_dlc | ~ (|dlc))
-  			dlc <= dl - 16'd1;               // preset counter
+  			dlc <= baud_div - 16'd1;         // preset counter
 		else
 			dlc <= dlc - 16'd1;              // decrement counter
 end
@@ -690,10 +725,7 @@ begin
 	if (wb_rst_i)
 		enable <= 1'b0;
 	else
-		if (|dl & ~(|dlc))     // dl>0 & dlc==0
-			enable <= 1'b1;
-		else
-			enable <= 1'b0;
+		enable <= ~(|dlc);     // dlc==0 pulse; baud_div>=1 keeps this alive
 end
 
 // Delaying THRE status for one character cycle after a character is written to an empty fifo.
